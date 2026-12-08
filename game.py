@@ -18,7 +18,7 @@ except ImportError:  # Tkinter can be installed separately on some Linux distrib
     ttk = None  # type: ignore[assignment]
 
 
-GEONAMES_URL = "https://download.geonames.org/export/dump/cities5000.zip"
+GEONAMES_URL = "https://download.geonames.org/export/dump/cities1000.zip"
 IGNORED_ENDINGS = frozenset("ьъы")
 DIFFICULTIES = ("Лёгкий", "Средний", "Сложный")
 
@@ -51,7 +51,8 @@ def last_letter(name: str) -> str:
 
 
 def city_key(name: str) -> str:
-    return " ".join(name.casefold().replace("ё", "е").split())
+    # casefold makes lookups case-insensitive, so e.g. "москва" and "МОСКВА" match.
+    return " ".join(name.strip().casefold().replace("ё", "е").split())
 
 
 def has_cyrillic(name: str) -> bool:
@@ -115,11 +116,22 @@ def choose_ai_city(
     if difficulty == "Лёгкий":
         return random.choice(options)
 
+    # Count outgoing options once. The old per-candidate full scan made this
+    # quadratic, which could freeze the UI when the larger cities1000 list was used.
+    starts_count: dict[str, int] = {}
+    for city_id, city in unique_cities.items():
+        if city_id in used_ids:
+            continue
+        start = first_letter(city.name)
+        starts_count[start] = starts_count.get(start, 0) + 1
+
     ranked: list[tuple[int, City]] = []
     for city in options:
-        next_letter = last_letter(city.name)
-        replies = available_cities(unique_cities, used_ids | {city.geoname_id}, next_letter)
-        ranked.append((len(replies), city))
+        start = first_letter(city.name)
+        outgoing = last_letter(city.name)
+        # This city is itself in the remaining list, but will be consumed by the move.
+        replies = starts_count.get(outgoing, 0) - int(start == outgoing)
+        ranked.append((replies, city))
 
     if difficulty == "Сложный":
         best_score = min(score for score, _city in ranked)
@@ -239,7 +251,7 @@ class CitiesGame:
         bottom.pack(side="bottom", fill="x", pady=(16, 0))
         self.restart_button = ttk.Button(bottom, text="Новая игра", command=self.new_game)
         self.restart_button.pack(side="left")
-        tk.Label(bottom, text="Данные: GeoNames · cities5000", bg=self.BG, fg=self.MUTED,
+        tk.Label(bottom, text="Данные: GeoNames · cities1000", bg=self.BG, fg=self.MUTED,
                  font=("TkDefaultFont", 9)).pack(side="right", pady=8)
 
     def _set_play_controls(self, enabled: bool) -> None:
