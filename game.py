@@ -21,6 +21,24 @@ except ImportError:  # Tkinter can be installed separately on some Linux distrib
 GEONAMES_URL = "https://download.geonames.org/export/dump/cities1000.zip"
 IGNORED_ENDINGS = frozenset("ьъы")
 DIFFICULTIES = ("Лёгкий", "Средний", "Сложный")
+THEMES = ("Светлая", "Тёмная", "Лавандовая")
+THEME_PALETTES = {
+    "Светлая": {
+        "BG": "#f3f6fb", "CARD": "#ffffff", "INK": "#17243a", "MUTED": "#718096",
+        "ACCENT": "#3867f4", "GREEN": "#14875a", "RED": "#c83b4b", "ENTRY": "#ffffff",
+        "BORDER": "#e4eaf3",
+    },
+    "Тёмная": {
+        "BG": "#131a27", "CARD": "#202b3c", "INK": "#edf2fb", "MUTED": "#a7b3c6",
+        "ACCENT": "#91adff", "GREEN": "#6ed5a1", "RED": "#ff8b9a", "ENTRY": "#172131",
+        "BORDER": "#344258",
+    },
+    "Лавандовая": {
+        "BG": "#f3efff", "CARD": "#ffffff", "INK": "#31264a", "MUTED": "#756c88",
+        "ACCENT": "#7954d8", "GREEN": "#237a60", "RED": "#c04a79", "ENTRY": "#ffffff",
+        "BORDER": "#e4def4",
+    },
+}
 
 
 @dataclass(frozen=True)
@@ -153,13 +171,16 @@ class CitiesGame:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Города")
-        self.root.geometry("640x720")
-        self.root.minsize(500, 620)
+        self.root.geometry("680x880")
+        self.root.minsize(560, 740)
+        self.current_theme = "Светлая"
+        self._set_palette(self.current_theme)
         self.root.configure(bg=self.BG)
 
         self.cities: dict[str, City] = {}
         self.unique_cities: dict[str, City] = {}
         self.used_ids: set[str] = set()
+        self.history: list[tuple[str, str]] = []
         self.current_city = ""
         self.turn = 0  # 0 — player, 1 — AI
         self.scores = [0, 0]
@@ -173,13 +194,67 @@ class CitiesGame:
         self._set_play_controls(False)
         threading.Thread(target=self._load_data, daemon=True).start()
 
+    def _set_palette(self, name: str) -> None:
+        self.current_theme = name
+        for key, value in THEME_PALETTES[name].items():
+            setattr(self, key, value)
+
     def _style(self) -> None:
         style = ttk.Style(self.root)
         style.theme_use("clam")
         style.configure("TEntry", padding=(14, 14), font=("TkDefaultFont", 16),
-                        fieldbackground="#ffffff", foreground=self.INK)
-        style.configure("TButton", font=("TkDefaultFont", 11, "bold"), padding=(12, 11))
-        style.configure("TCombobox", padding=6, font=("TkDefaultFont", 11))
+                        fieldbackground=self.ENTRY, foreground=self.INK)
+        style.configure("TButton", font=("TkDefaultFont", 11, "bold"), padding=(12, 11),
+                        background=self.CARD, foreground=self.INK)
+        style.map("TButton", background=[("active", self.ACCENT)],
+                  foreground=[("active", self.CARD)])
+        style.configure("TCombobox", padding=6, font=("TkDefaultFont", 11),
+                        fieldbackground=self.CARD, background=self.CARD, foreground=self.INK)
+        style.configure("Vertical.TScrollbar", background=self.CARD, troughcolor=self.BG)
+
+    def _change_theme(self, _event: object | None = None) -> None:
+        selected = self.theme_name.get()
+        if selected == self.current_theme:
+            return
+        old = {key: getattr(self, key) for key in THEME_PALETTES[selected]}
+        self._set_palette(selected)
+        self.root.configure(bg=self.BG)
+        self._style()
+
+        foregrounds = {
+            old["INK"]: self.INK,
+            old["MUTED"]: self.MUTED,
+            old["ACCENT"]: self.ACCENT,
+            old["GREEN"]: self.GREEN,
+            old["RED"]: self.RED,
+        }
+
+        def recolor(widget: tk.Widget) -> None:
+            if isinstance(widget, tk.Frame):
+                background = widget.cget("bg")
+                if background == old["BG"]:
+                    widget.configure(bg=self.BG)
+                elif background == old["CARD"]:
+                    widget.configure(bg=self.CARD)
+                if widget in (self.card, self.history_frame):
+                    widget.configure(highlightbackground=self.BORDER)
+            elif isinstance(widget, tk.Label):
+                background = widget.cget("bg")
+                if background == old["BG"]:
+                    widget.configure(bg=self.BG)
+                elif background == old["CARD"]:
+                    widget.configure(bg=self.CARD)
+                widget.configure(fg=foregrounds.get(widget.cget("fg"), widget.cget("fg")))
+            elif isinstance(widget, tk.Listbox):
+                widget.configure(
+                    bg=self.CARD, fg=self.INK, selectbackground=self.ACCENT,
+                    selectforeground=self.CARD,
+                    highlightbackground=self.BORDER,
+                )
+            for child in widget.winfo_children():
+                recolor(child)
+
+        recolor(self.main)
 
     def _build_ui(self) -> None:
         self.main = tk.Frame(self.root, bg=self.BG, padx=34, pady=24)
@@ -200,9 +275,18 @@ class CitiesGame:
             state="readonly", width=12,
         )
         self.difficulty_box.pack(side="left")
+        tk.Label(difficulty_row, text="Тема", bg=self.BG, fg=self.MUTED,
+                 font=("TkDefaultFont", 10, "bold")).pack(side="left", padx=(18, 8))
+        self.theme_name = tk.StringVar(value=self.current_theme)
+        self.theme_box = ttk.Combobox(
+            difficulty_row, textvariable=self.theme_name, values=THEMES,
+            state="readonly", width=12,
+        )
+        self.theme_box.pack(side="left")
+        self.theme_box.bind("<<ComboboxSelected>>", self._change_theme)
 
         self.card = tk.Frame(self.main, bg=self.CARD, padx=24, pady=20,
-                             highlightthickness=1, highlightbackground="#e4eaf3")
+                             highlightthickness=1, highlightbackground=self.BORDER)
         self.card.pack(fill="x")
         self.turn_label = tk.Label(self.card, text="Загружаем список городов…", bg=self.CARD,
                                    fg=self.MUTED, font=("TkDefaultFont", 12, "bold"))
@@ -239,9 +323,28 @@ class CitiesGame:
         self.hint_button = ttk.Button(actions, text="Подсказка", command=self.show_hint)
         self.hint_button.grid(row=0, column=1, sticky="ew", padx=(5, 0))
 
+        self.history_title = tk.Label(self.main, text="НАЗВАННЫЕ ГОРОДА", bg=self.BG, fg=self.MUTED,
+                                      font=("TkDefaultFont", 10, "bold"))
+        self.history_title.pack(anchor="w", pady=(8, 6))
+        self.history_frame = tk.Frame(self.main, bg=self.CARD,
+                                      highlightthickness=1, highlightbackground=self.BORDER)
+        self.history_frame.pack(fill="both", expand=True)
+        self.history_list = tk.Listbox(
+            self.history_frame, height=6, bg=self.CARD, fg=self.INK,
+            selectbackground=self.ACCENT, selectforeground=self.CARD,
+            activestyle="none", borderwidth=0, highlightthickness=0,
+            font=("TkDefaultFont", 11),
+        )
+        self.history_scroll = ttk.Scrollbar(
+            self.history_frame, orient="vertical", command=self.history_list.yview,
+        )
+        self.history_list.configure(yscrollcommand=self.history_scroll.set)
+        self.history_list.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=6)
+        self.history_scroll.pack(side="right", fill="y", padx=(2, 4), pady=4)
+
         self.hint_label = tk.Label(self.main, text="", bg=self.BG, fg=self.ACCENT,
-                                   font=("TkDefaultFont", 11, "bold"), wraplength=520)
-        self.hint_label.pack(fill="x", pady=(2, 4))
+                                   font=("TkDefaultFont", 10, "bold"), wraplength=520)
+        self.hint_label.pack(fill="x", pady=(4, 2))
         self.message = tk.Label(self.main, text="Подключаемся к GeoNames…", bg=self.BG,
                                fg=self.MUTED, wraplength=520, font=("TkDefaultFont", 11),
                                justify="center", height=2)
@@ -300,7 +403,7 @@ class CitiesGame:
         if not self.current_city:
             self.city_hint.configure(text="Первый ход — ваш, назовите любой город")
             tk.Label(self.city_line, text="Назовите первый город", bg=self.CARD,
-                     fg="#a1aec0", font=("TkDefaultFont", 20, "bold")).pack()
+                     fg=self.MUTED, font=("TkDefaultFont", 20, "bold")).pack()
             return
 
         self.city_hint.configure(text="Следующий город начинается с подсвеченной буквы")
@@ -343,6 +446,9 @@ class CitiesGame:
     def _play_city(self, city: City, player: int) -> None:
         self.used_ids.add(city.geoname_id)
         self.current_city = city.name
+        self.history.append(("Вы" if player == 0 else "ИИ", city.name))
+        self.history_list.insert("end", f"{len(self.history)}. {self.history[-1][0]}: {city.name}")
+        self.history_list.see("end")
         self.scores[player] += 1
         self.turn = 1 - player
         self._render_turn()
@@ -389,7 +495,14 @@ class CitiesGame:
             self.hint_label.configure(text="Подходящих городов больше нет.", fg=self.RED)
             return
         suggestion = random.choice(options)
-        self.hint_label.configure(text=f"Подсказка: {suggestion.name}", fg=self.ACCENT)
+        self.entry.delete(0, "end")
+        self.entry.insert(0, suggestion.name)
+        self.entry.focus_set()
+        self.entry.icursor("end")
+        self.hint_label.configure(
+            text=f"Подсказка вставлена в поле: «{suggestion.name}». Нажмите «Сказать город».",
+            fg=self.ACCENT,
+        )
 
     def _finish(self, title: str, detail: str) -> None:
         self.finished = True
@@ -409,6 +522,8 @@ class CitiesGame:
                 pass
             self.ai_job = None
         self.used_ids.clear()
+        self.history.clear()
+        self.history_list.delete(0, "end")
         self.current_city = ""
         self.turn = 0
         self.scores = [0, 0]
