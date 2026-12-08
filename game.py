@@ -19,15 +19,9 @@ except ImportError:  # Tkinter can be installed separately on some Linux distrib
     tk = None  # type: ignore[assignment]
     ttk = None  # type: ignore[assignment]
 
-try:
-    from PIL import Image, ImageTk
-except ImportError:  # Pillow is required only for displaying downloaded thumbnails.
-    Image = None  # type: ignore[assignment]
-    ImageTk = None  # type: ignore[assignment]
-
-
 GEONAMES_URL = "https://download.geonames.org/export/dump/cities1000.zip"
 IGNORED_ENDINGS = frozenset("ьъы")
+CITY_FEATURE_CODES = frozenset({"PPLC", "PPLG", "PPLA", "PPLA2", "PPLA3", "PPLA4", "PPLA5"})
 DIFFICULTIES = ("Лёгкий", "Средний", "Сложный")
 THEMES = ("Светлая", "Тёмная", "Лавандовая")
 THEME_PALETTES = {
@@ -63,7 +57,6 @@ class City:
 class CityDetails:
     summary: str
     description: str
-    image_data: bytes | None
 
 
 def normalize_letter(letter: str) -> str:
@@ -113,7 +106,7 @@ def load_cities() -> tuple[dict[str, City], dict[str, City]]:
     with urllib.request.urlopen(request, timeout=35) as response:
         archive = response.read()
 
-    aliases: dict[str, City] = {}
+    city_names: dict[str, City] = {}
     unique_cities: dict[str, City] = {}
     with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
         data_file = next((name for name in zipped.namelist() if name.endswith(".txt")), None)
@@ -122,32 +115,41 @@ def load_cities() -> tuple[dict[str, City], dict[str, City]]:
         with zipped.open(data_file) as source:
             for raw_line in source:
                 fields = raw_line.decode("utf-8", errors="replace").rstrip("\r\n").split("\t")
-                if len(fields) < 4:
+                if len(fields) < 15 or fields[6] != "P":
                     continue
                 geoname_id = fields[0]
-                country_code = fields[8] if len(fields) > 8 else ""
+                country_code = fields[8]
                 try:
-                    population = int(fields[14]) if len(fields) > 14 and fields[14] else 0
+                    population = int(fields[14]) if fields[14] else 0
                 except ValueError:
                     population = 0
+                feature_code = fields[7]
+                # Keep named cities: national/regional capitals and administrative seats,
+                # plus generic populated places with at least 10,000 residents.
+                is_city = (
+                    feature_code in CITY_FEATURE_CODES
+                    or (feature_code == "PPL" and population >= 10_000)
+                )
+                if not is_city:
+                    continue
                 try:
                     latitude = float(fields[4])
                     longitude = float(fields[5])
-                except (ValueError, IndexError):
+                except ValueError:
                     latitude = longitude = None
-                names = [fields[1], *fields[3].split(",")]
+                # Use GeoNames' canonical primary name only; alternate labels caused false matches.
+                names = [fields[1]]
                 for candidate in names:
                     name = candidate.strip()
                     if not name or not has_only_russian_letters(name) or not first_letter(name):
                         continue
                     city = City(geoname_id, name, population, country_code, latitude, longitude)
-                    aliases.setdefault(city_key(name), city)
-                    # Keep just one display name per GeoNames ID for AI moves.
+                    city_names.setdefault(city_key(name), city)
                     unique_cities.setdefault(geoname_id, city)
 
-    if not aliases:
-        raise ValueError("Источник загрузился, но русскоязычные названия городов не найдены.")
-    return aliases, unique_cities
+    if not city_names:
+        raise ValueError("Источник загрузился, но подтверждённые названия городов на кириллице не найдены.")
+    return city_names, unique_cities
 
 
 def available_cities(
@@ -226,7 +228,6 @@ class CitiesGame:
         self.ai_pending = False
         self.ai_job: str | None = None
         self.fact_token = 0
-        self.current_photo = None
 
         self._style()
         self._build_ui()
@@ -327,32 +328,26 @@ class CitiesGame:
         self.card = tk.Frame(self.main, bg=self.CARD, padx=24, pady=20,
                              highlightthickness=1, highlightbackground=self.BORDER)
         self.card.pack(fill="x")
-        self.card.columnconfigure(0, weight=3)
-        self.card.columnconfigure(1, weight=2)
+        self.card.columnconfigure(0, weight=1)
         self.turn_label = tk.Label(self.card, text="Загружаем список городов…", bg=self.CARD,
                                    fg=self.MUTED, font=("TkDefaultFont", 12, "bold"))
-        self.turn_label.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.turn_label.grid(row=0, column=0, sticky="ew")
         self.city_line = tk.Frame(self.card, bg=self.CARD)
-        self.city_line.grid(row=1, column=0, sticky="w", pady=(10, 4))
+        self.city_line.grid(row=1, column=0, sticky="ew", pady=(10, 4))
         self.city_hint = tk.Label(self.card, text="", bg=self.CARD, fg=self.MUTED,
-                                  font=("TkDefaultFont", 11), wraplength=330, justify="left")
-        self.city_hint.grid(row=2, column=0, sticky="w", pady=(0, 6))
+                                  font=("TkDefaultFont", 11), wraplength=590, justify="center")
+        self.city_hint.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         self.details_label = tk.Label(
-            self.card, text="", bg=self.CARD, fg=self.MUTED, wraplength=330,
-            font=("TkDefaultFont", 9), justify="left",
+            self.card, text="", bg=self.CARD, fg=self.MUTED, wraplength=590,
+            font=("TkDefaultFont", 9), justify="center",
         )
-        self.details_label.grid(row=3, column=0, sticky="w")
-        self.photo_label = tk.Label(
-            self.card, text="Фото появится после первого хода", bg=self.CARD, fg=self.MUTED,
-            font=("TkDefaultFont", 10), justify="center", wraplength=240,
-        )
-        self.photo_label.grid(row=1, column=1, rowspan=3, sticky="e", padx=(8, 0), pady=(8, 0))
+        self.details_label.grid(row=3, column=0, sticky="ew")
         self.fact_label = tk.Label(
             self.card, text="Информация о городе появится после первого хода",
             bg=self.CARD, fg=self.MUTED, wraplength=590,
             font=("TkDefaultFont", 10), justify="center",
         )
-        self.fact_label.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.fact_label.grid(row=4, column=0, sticky="ew", pady=(10, 0))
 
         self.score_row = tk.Frame(self.main, bg=self.BG)
         self.score_row.pack(fill="x", pady=(14, 22))
@@ -411,7 +406,7 @@ class CitiesGame:
         bottom.pack(side="bottom", fill="x", pady=(16, 0))
         self.restart_button = ttk.Button(bottom, text="Новая игра", command=self.new_game)
         self.restart_button.pack(side="left")
-        tk.Label(bottom, text="Города: GeoNames · фото и справка: Википедия", bg=self.BG, fg=self.MUTED,
+        tk.Label(bottom, text="Города: GeoNames · справка: Википедия", bg=self.BG, fg=self.MUTED,
                  font=("TkDefaultFont", 9)).pack(side="right", pady=8)
 
     def _set_play_controls(self, enabled: bool) -> None:
@@ -479,8 +474,6 @@ class CitiesGame:
     def _request_city_details(self, city: City) -> None:
         self.fact_token += 1
         token = self.fact_token
-        self.current_photo = None
-        self.photo_label.configure(image="", text="Загружаем фото города…")
         self.fact_label.configure(text=f"Ищем информацию о городе {city.name}…")
         self.details_label.configure(text=self._format_city_metadata(city))
         threading.Thread(
@@ -502,7 +495,6 @@ class CitiesGame:
     def _fetch_city_details(self, city: City, token: int) -> None:
         summary = ""
         description = ""
-        image_data = None
         try:
             title = urllib.parse.quote(city.name.replace(" ", "_"), safe="")
             request = urllib.request.Request(
@@ -515,19 +507,6 @@ class CitiesGame:
             description = " ".join(str(payload.get("description") or "").split())
             if len(summary) > 460:
                 summary = summary[:457].rsplit(" ", 1)[0] + "…"
-
-            image_info = payload.get("thumbnail") or payload.get("originalimage") or {}
-            thumbnail = image_info.get("source", "")
-            thumbnail_url = urllib.parse.urlsplit(thumbnail)
-            if (thumbnail_url.scheme == "https"
-                    and thumbnail_url.hostname in {"upload.wikimedia.org", "commons.wikimedia.org"}):
-                image_request = urllib.request.Request(
-                    thumbnail, headers={"User-Agent": "ChainSityTkGame/1.0"},
-                )
-                with urllib.request.urlopen(image_request, timeout=8) as response:
-                    image_data = response.read(4_000_001)
-                if len(image_data) > 4_000_000:
-                    image_data = None
         except Exception:
             pass
 
@@ -538,31 +517,16 @@ class CitiesGame:
             else:
                 summary = "Краткая справка для этого города пока недоступна."
 
-        details = CityDetails(summary, description, image_data)
+        details = CityDetails(summary, description)
         try:
             self.root.after(0, lambda: self._show_city_details(token, details))
         except Exception:
             pass
 
     def _show_city_details(self, token: int, details: CityDetails) -> None:
-        if token != self.fact_token:
-            return
-        self.fact_label.configure(text=f"{details.description} — {details.summary}" if details.description
-                                  else details.summary)
-        if details.image_data and Image is not None and ImageTk is not None:
-            try:
-                with Image.open(io.BytesIO(details.image_data)) as source:
-                    image = source.convert("RGB")
-                    image.thumbnail((240, 160))
-                self.current_photo = ImageTk.PhotoImage(image, master=self.root)
-                self.photo_label.configure(image=self.current_photo, text="")
-            except Exception:
-                self.photo_label.configure(image="", text="Не удалось показать фото города")
-                self.current_photo = None
-        elif not details.image_data:
-            self.photo_label.configure(image="", text="Фото для этого города не найдено")
-        elif Image is None or ImageTk is None:
-            self.photo_label.configure(image="", text="Для показа фото установите Pillow (pip install Pillow)")
+        if token == self.fact_token:
+            text = f"{details.description} — {details.summary}" if details.description else details.summary
+            self.fact_label.configure(text=text)
 
     def submit(self) -> None:
         if self.loading or self.finished or self.ai_pending or self.turn != 0:
@@ -679,8 +643,6 @@ class CitiesGame:
         self.finished = False
         self.ai_pending = False
         self.fact_token += 1
-        self.current_photo = None
-        self.photo_label.configure(image="", text="Фото появится после первого хода")
         self.details_label.configure(text="")
         self.fact_label.configure(text="Информация о городе появится после первого хода")
         self.entry.delete(0, "end")
