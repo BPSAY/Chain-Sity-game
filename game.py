@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import io
+import json
 import random
 import threading
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -45,6 +47,8 @@ THEME_PALETTES = {
 class City:
     geoname_id: str
     name: str
+    population: int = 0
+    country_code: str = ""
 
 
 def normalize_letter(letter: str) -> str:
@@ -73,8 +77,16 @@ def city_key(name: str) -> str:
     return " ".join(name.strip().casefold().replace("ё", "е").split())
 
 
-def has_cyrillic(name: str) -> bool:
-    return any("а" <= char.casefold() <= "я" or char.casefold() == "ё" for char in name)
+def has_only_russian_letters(name: str) -> bool:
+    letters = [char.casefold() for char in name if char.isalpha()]
+    return bool(letters) and all("а" <= char <= "я" or char == "ё" for char in letters)
+
+
+def contains_non_russian_letter(name: str) -> bool:
+    return any(
+        char.isalpha() and not ("а" <= char.casefold() <= "я" or char.casefold() == "ё")
+        for char in name
+    )
 
 
 def load_cities() -> tuple[dict[str, City], dict[str, City]]:
@@ -98,12 +110,17 @@ def load_cities() -> tuple[dict[str, City], dict[str, City]]:
                 if len(fields) < 4:
                     continue
                 geoname_id = fields[0]
+                country_code = fields[8] if len(fields) > 8 else ""
+                try:
+                    population = int(fields[14]) if len(fields) > 14 and fields[14] else 0
+                except ValueError:
+                    population = 0
                 names = [fields[1], *fields[3].split(",")]
                 for candidate in names:
                     name = candidate.strip()
-                    if not name or not has_cyrillic(name) or not first_letter(name):
+                    if not name or not has_only_russian_letters(name) or not first_letter(name):
                         continue
-                    city = City(geoname_id, name)
+                    city = City(geoname_id, name, population, country_code)
                     aliases.setdefault(city_key(name), city)
                     # Keep just one display name per GeoNames ID for AI moves.
                     unique_cities.setdefault(geoname_id, city)
@@ -188,6 +205,7 @@ class CitiesGame:
         self.finished = False
         self.ai_pending = False
         self.ai_job: str | None = None
+        self.fact_token = 0
 
         self._style()
         self._build_ui()
@@ -296,6 +314,12 @@ class CitiesGame:
         self.city_hint = tk.Label(self.card, text="", bg=self.CARD, fg=self.MUTED,
                                   font=("TkDefaultFont", 11))
         self.city_hint.pack()
+        self.fact_label = tk.Label(
+            self.card, text="Интересный факт появится после первого города",
+            bg=self.CARD, fg=self.MUTED, wraplength=550,
+            font=("TkDefaultFont", 10), justify="center",
+        )
+        self.fact_label.pack(fill="x", pady=(10, 0))
 
         self.score_row = tk.Frame(self.main, bg=self.BG)
         self.score_row.pack(fill="x", pady=(14, 22))
@@ -419,12 +443,56 @@ class CitiesGame:
     def _available(self, letter: str) -> list[City]:
         return available_cities(self.unique_cities, self.used_ids, letter)
 
+    def _request_city_fact(self, city: City) -> None:
+        self.fact_token += 1
+        token = self.fact_token
+        self.fact_label.configure(text=f"Ищем интересный факт о городе {city.name}…")
+        threading.Thread(
+            target=self._fetch_city_fact, args=(city, token), daemon=True,
+        ).start()
+
+    def _fetch_city_fact(self, city: City, token: int) -> None:
+        fact = ""
+        try:
+            title = urllib.parse.quote(city.name.replace(" ", "_"), safe="")
+            request = urllib.request.Request(
+                f"https://ru.wikipedia.org/api/rest_v1/page/summary/{title}",
+                headers={"User-Agent": "ChainSityTkGame/1.0 (https://github.com/BPSAY/Chain-Sity-game)"},
+            )
+            with urllib.request.urlopen(request, timeout=6) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            extract = " ".join(payload.get("extract", "").split())
+            if extract:
+                if len(extract) > 260:
+                    extract = extract[:257].rsplit(" ", 1)[0] + "…"
+                fact = f"Интересный факт: {extract}"
+        except Exception:
+            pass
+
+        if not fact and city.population:
+            population = f"{city.population:,}".replace(",", " ")
+            fact = f"Интересный факт: по данным GeoNames, население города — около {population} человек."
+        elif not fact:
+            fact = "Пока не удалось загрузить факт об этом городе."
+
+        try:
+            self.root.after(0, lambda: self._show_city_fact(token, fact))
+        except Exception:
+            pass
+
+    def _show_city_fact(self, token: int, fact: str) -> None:
+        if token == self.fact_token:
+            self.fact_label.configure(text=fact)
+
     def submit(self) -> None:
         if self.loading or self.finished or self.ai_pending or self.turn != 0:
             return
         entered = self.entry.get().strip()
         if not entered:
             self._show_message("Введите название города.", self.RED)
+            return
+        if contains_non_russian_letter(entered):
+            self._show_message("Введите название, используя только русские буквы.", self.RED)
             return
 
         city = self.cities.get(city_key(entered))
@@ -452,6 +520,7 @@ class CitiesGame:
         self.scores[player] += 1
         self.turn = 1 - player
         self._render_turn()
+        self._request_city_fact(city)
 
         next_letter = last_letter(self.current_city)
         if not self._available(next_letter):
@@ -529,6 +598,8 @@ class CitiesGame:
         self.scores = [0, 0]
         self.finished = False
         self.ai_pending = False
+        self.fact_token += 1
+        self.fact_label.configure(text="Интересный факт появится после первого города")
         self.entry.delete(0, "end")
         self.hint_label.configure(text="", fg=self.ACCENT)
         self._set_play_controls(not self.loading)
