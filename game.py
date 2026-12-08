@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Города — небольшая игра для двух игроков на одном компьютере.
-
-Список названий загружается из GeoNames при запуске и хранится только в памяти.
-"""
+"""«Города» — игра против ИИ на Python и Tkinter."""
 
 from __future__ import annotations
 
@@ -11,6 +8,7 @@ import random
 import threading
 import urllib.request
 import zipfile
+from dataclasses import dataclass
 
 try:
     import tkinter as tk
@@ -22,15 +20,21 @@ except ImportError:  # Tkinter can be installed separately on some Linux distrib
 
 GEONAMES_URL = "https://download.geonames.org/export/dump/cities5000.zip"
 IGNORED_ENDINGS = frozenset("ьъы")
+DIFFICULTIES = ("Лёгкий", "Средний", "Сложный")
+
+
+@dataclass(frozen=True)
+class City:
+    geoname_id: str
+    name: str
 
 
 def normalize_letter(letter: str) -> str:
-    """Treat ё and е as the same letter, как принято в игре."""
+    """Считаем «ё» и «е» одной буквой."""
     return "е" if letter.casefold() == "ё" else letter.casefold()
 
 
 def letters_in(name: str) -> list[tuple[int, str]]:
-    """Return (position, normalized letter) pairs for a city name."""
     return [(i, normalize_letter(char)) for i, char in enumerate(name) if char.isalpha()]
 
 
@@ -41,12 +45,9 @@ def first_letter(name: str) -> str:
 
 def last_letter(name: str) -> str:
     letters = letters_in(name)
-    if not letters:
-        return ""
-    # Ь, Ъ and Ы do not start a city in the usual Russian rules.
     while len(letters) > 1 and letters[-1][1] in IGNORED_ENDINGS:
         letters.pop()
-    return letters[-1][1]
+    return letters[-1][1] if letters else ""
 
 
 def city_key(name: str) -> str:
@@ -57,8 +58,8 @@ def has_cyrillic(name: str) -> bool:
     return any("а" <= char.casefold() <= "я" or char.casefold() == "ё" for char in name)
 
 
-def load_cities() -> dict[str, str]:
-    """Fetch GeoNames' cities with population >= 5,000; keep Russian-script names."""
+def load_cities() -> tuple[dict[str, City], dict[str, City]]:
+    """Загружает GeoNames в память. Ключи — названия, значения — уникальные города."""
     request = urllib.request.Request(
         GEONAMES_URL,
         headers={"User-Agent": "GorodaTkinter/1.0 (city-chain game)"},
@@ -66,7 +67,8 @@ def load_cities() -> dict[str, str]:
     with urllib.request.urlopen(request, timeout=35) as response:
         archive = response.read()
 
-    cities: dict[str, str] = {}
+    aliases: dict[str, City] = {}
+    unique_cities: dict[str, City] = {}
     with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
         data_file = next((name for name in zipped.namelist() if name.endswith(".txt")), None)
         if data_file is None:
@@ -76,18 +78,55 @@ def load_cities() -> dict[str, str]:
                 fields = raw_line.decode("utf-8", errors="replace").rstrip("\r\n").split("\t")
                 if len(fields) < 4:
                     continue
-                # GeoNames fields: id, name, ASCII name, comma-separated alternate names...
+                geoname_id = fields[0]
                 names = [fields[1], *fields[3].split(",")]
                 for candidate in names:
                     name = candidate.strip()
                     if not name or not has_cyrillic(name) or not first_letter(name):
                         continue
-                    key = city_key(name)
-                    cities.setdefault(key, name)
+                    city = City(geoname_id, name)
+                    aliases.setdefault(city_key(name), city)
+                    # Keep just one display name per GeoNames ID for AI moves.
+                    unique_cities.setdefault(geoname_id, city)
 
-    if not cities:
+    if not aliases:
         raise ValueError("Источник загрузился, но русскоязычные названия городов не найдены.")
-    return cities
+    return aliases, unique_cities
+
+
+def available_cities(
+    unique_cities: dict[str, City], used_ids: set[str], required_letter: str = ""
+) -> list[City]:
+    """Все ещё не использованные города, подходящие к требуемой букве."""
+    return [
+        city for city_id, city in unique_cities.items()
+        if city_id not in used_ids
+        and (not required_letter or first_letter(city.name) == required_letter)
+    ]
+
+
+def choose_ai_city(
+    unique_cities: dict[str, City], used_ids: set[str], required_letter: str, difficulty: str
+) -> City | None:
+    """Лёгкий играет случайно, средний оставляет больше ходов, сложный — меньше."""
+    options = available_cities(unique_cities, used_ids, required_letter)
+    if not options:
+        return None
+    if difficulty == "Лёгкий":
+        return random.choice(options)
+
+    ranked: list[tuple[int, City]] = []
+    for city in options:
+        next_letter = last_letter(city.name)
+        replies = available_cities(unique_cities, used_ids | {city.geoname_id}, next_letter)
+        ranked.append((len(replies), city))
+
+    if difficulty == "Сложный":
+        best_score = min(score for score, _city in ranked)
+    else:
+        best_score = max(score for score, _city in ranked)
+    best_moves = [city for score, city in ranked if score == best_score]
+    return random.choice(best_moves)
 
 
 class CitiesGame:
@@ -102,20 +141,24 @@ class CitiesGame:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Города")
-        self.root.geometry("620x680")
-        self.root.minsize(480, 580)
+        self.root.geometry("640x720")
+        self.root.minsize(500, 620)
         self.root.configure(bg=self.BG)
 
-        self.cities: dict[str, str] = {}
-        self.used: set[str] = set()
+        self.cities: dict[str, City] = {}
+        self.unique_cities: dict[str, City] = {}
+        self.used_ids: set[str] = set()
         self.current_city = ""
-        self.turn = 0
+        self.turn = 0  # 0 — player, 1 — AI
         self.scores = [0, 0]
         self.loading = True
+        self.finished = False
+        self.ai_pending = False
+        self.ai_job: str | None = None
 
         self._style()
         self._build_ui()
-        self._set_loading(True)
+        self._set_play_controls(False)
         threading.Thread(target=self._load_data, daemon=True).start()
 
     def _style(self) -> None:
@@ -123,38 +166,49 @@ class CitiesGame:
         style.theme_use("clam")
         style.configure("TEntry", padding=(14, 14), font=("TkDefaultFont", 16),
                         fieldbackground="#ffffff", foreground=self.INK)
-        style.configure("TButton", font=("TkDefaultFont", 12, "bold"), padding=(14, 12))
+        style.configure("TButton", font=("TkDefaultFont", 11, "bold"), padding=(12, 11))
+        style.configure("TCombobox", padding=6, font=("TkDefaultFont", 11))
 
     def _build_ui(self) -> None:
-        self.main = tk.Frame(self.root, bg=self.BG, padx=34, pady=28)
+        self.main = tk.Frame(self.root, bg=self.BG, padx=34, pady=24)
         self.main.pack(fill="both", expand=True)
 
-        tk.Label(self.main, text="ИГРА ДЛЯ ДВОИХ", bg=self.BG, fg=self.ACCENT,
+        tk.Label(self.main, text="СЫГРАЙ ПРОТИВ КОМПЬЮТЕРА", bg=self.BG, fg=self.ACCENT,
                  font=("TkDefaultFont", 10, "bold")).pack(anchor="center")
         tk.Label(self.main, text="Города", bg=self.BG, fg=self.INK,
-                 font=("TkDefaultFont", 30, "bold")).pack(pady=(4, 20))
+                 font=("TkDefaultFont", 30, "bold")).pack(pady=(4, 10))
 
-        self.card = tk.Frame(self.main, bg=self.CARD, padx=24, pady=22,
+        difficulty_row = tk.Frame(self.main, bg=self.BG)
+        difficulty_row.pack(pady=(0, 16))
+        tk.Label(difficulty_row, text="Сложность ИИ", bg=self.BG, fg=self.MUTED,
+                 font=("TkDefaultFont", 10, "bold")).pack(side="left", padx=(0, 10))
+        self.difficulty = tk.StringVar(value="Средний")
+        self.difficulty_box = ttk.Combobox(
+            difficulty_row, textvariable=self.difficulty, values=DIFFICULTIES,
+            state="readonly", width=12,
+        )
+        self.difficulty_box.pack(side="left")
+
+        self.card = tk.Frame(self.main, bg=self.CARD, padx=24, pady=20,
                              highlightthickness=1, highlightbackground="#e4eaf3")
         self.card.pack(fill="x")
-
-        self.turn_label = tk.Label(self.card, text="Загрузка списка городов…", bg=self.CARD,
+        self.turn_label = tk.Label(self.card, text="Загружаем список городов…", bg=self.CARD,
                                    fg=self.MUTED, font=("TkDefaultFont", 12, "bold"))
         self.turn_label.pack()
         self.city_line = tk.Frame(self.card, bg=self.CARD)
-        self.city_line.pack(pady=(12, 5))
-        self.city_hint = tk.Label(self.card, text="Первый игрок может назвать любой город",
-                                  bg=self.CARD, fg=self.MUTED, font=("TkDefaultFont", 11))
+        self.city_line.pack(pady=(10, 4))
+        self.city_hint = tk.Label(self.card, text="", bg=self.CARD, fg=self.MUTED,
+                                  font=("TkDefaultFont", 11))
         self.city_hint.pack()
 
         self.score_row = tk.Frame(self.main, bg=self.BG)
-        self.score_row.pack(fill="x", pady=(16, 24))
+        self.score_row.pack(fill="x", pady=(14, 22))
         self.score_labels: list[tk.Label] = []
-        for player in range(2):
+        for title in ("Вы", "ИИ"):
             item = tk.Frame(self.score_row, bg=self.BG)
             item.pack(side="left", expand=True)
-            label = tk.Label(item, text=f"Игрок {player + 1}   0", bg=self.BG,
-                             fg=self.MUTED, font=("TkDefaultFont", 11, "bold"))
+            label = tk.Label(item, text=f"{title}   0", bg=self.BG, fg=self.MUTED,
+                             font=("TkDefaultFont", 11, "bold"))
             label.pack()
             self.score_labels.append(label)
 
@@ -163,116 +217,198 @@ class CitiesGame:
         self.entry = ttk.Entry(self.main, font=("TkDefaultFont", 16))
         self.entry.pack(fill="x")
         self.entry.bind("<Return>", lambda _event: self.submit())
-        self.submit_button = ttk.Button(self.main, text="Проверить город", command=self.submit)
-        self.submit_button.pack(fill="x", pady=(12, 12))
 
-        self.message = tk.Label(self.main, text="Подключаемся к источнику городов…",
-                               bg=self.BG, fg=self.MUTED, wraplength=520,
-                               font=("TkDefaultFont", 11), justify="center", height=2)
-        self.message.pack(fill="x")
+        actions = tk.Frame(self.main, bg=self.BG)
+        actions.pack(fill="x", pady=(12, 8))
+        actions.columnconfigure(0, weight=1, uniform="actions")
+        actions.columnconfigure(1, weight=1, uniform="actions")
+        self.submit_button = ttk.Button(actions, text="Сказать город", command=self.submit)
+        self.submit_button.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+        self.hint_button = ttk.Button(actions, text="Подсказка", command=self.show_hint)
+        self.hint_button.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+
+        self.hint_label = tk.Label(self.main, text="", bg=self.BG, fg=self.ACCENT,
+                                   font=("TkDefaultFont", 11, "bold"), wraplength=520)
+        self.hint_label.pack(fill="x", pady=(2, 4))
+        self.message = tk.Label(self.main, text="Подключаемся к GeoNames…", bg=self.BG,
+                               fg=self.MUTED, wraplength=520, font=("TkDefaultFont", 11),
+                               justify="center", height=2)
+        self.message.pack(fill="x", pady=(4, 0))
 
         bottom = tk.Frame(self.main, bg=self.BG)
-        bottom.pack(side="bottom", fill="x", pady=(20, 0))
-        self.restart_button = ttk.Button(bottom, text="Новая игра", command=self.new_game, state="disabled")
+        bottom.pack(side="bottom", fill="x", pady=(16, 0))
+        self.restart_button = ttk.Button(bottom, text="Новая игра", command=self.new_game)
         self.restart_button.pack(side="left")
         tk.Label(bottom, text="Данные: GeoNames · cities5000", bg=self.BG, fg=self.MUTED,
                  font=("TkDefaultFont", 9)).pack(side="right", pady=8)
 
-    def _set_loading(self, loading: bool) -> None:
-        self.loading = loading
-        state = "disabled" if loading else "normal"
+    def _set_play_controls(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
         self.entry.configure(state=state)
         self.submit_button.configure(state=state)
-        self.restart_button.configure(state=state)
+        self.hint_button.configure(state=state)
 
     def _load_data(self) -> None:
         try:
-            cities = load_cities()
-        except Exception as exc:  # show network/data errors in the window
+            cities, unique_cities = load_cities()
+        except Exception as exc:
             self.root.after(0, lambda error=str(exc): self._load_failed(error))
         else:
-            self.root.after(0, lambda: self._load_succeeded(cities))
+            self.root.after(0, lambda: self._load_succeeded(cities, unique_cities))
 
     def _load_failed(self, error: str) -> None:
-        self._set_loading(True)
+        self.loading = True
+        self._set_play_controls(False)
         self.turn_label.configure(text="Не удалось загрузить города")
         self.city_hint.configure(text="Для игры нужно подключение к интернету")
         self.message.configure(text=f"Проверьте интернет и перезапустите игру.\n{error}", fg=self.RED)
 
-    def _load_succeeded(self, cities: dict[str, str]) -> None:
+    def _load_succeeded(self, cities: dict[str, City], unique_cities: dict[str, City]) -> None:
         self.cities = cities
-        self._set_loading(False)
-        self.restart_button.configure(state="normal")
+        self.unique_cities = unique_cities
+        self.loading = False
+        self._set_play_controls(True)
         self._render_turn()
-        self.message.configure(text=f"Загружено названий: {len(cities):,}. Ходите по очереди.", fg=self.GREEN)
+        self.message.configure(text=f"Готово: {len(unique_cities):,} уникальных городов. Ваш ход!",
+                               fg=self.GREEN)
         self.entry.focus_set()
 
     def _render_turn(self) -> None:
         for child in self.city_line.winfo_children():
             child.destroy()
-        self.turn_label.configure(text=f"ХОД ИГРОКА {self.turn + 1}")
-        self.score_labels[self.turn].configure(fg=self.ACCENT)
-        self.score_labels[1 - self.turn].configure(fg=self.MUTED)
+        if self.finished:
+            self.turn_label.configure(text="ИГРА ОКОНЧЕНА")
+        elif self.ai_pending or self.turn == 1:
+            self.turn_label.configure(text="ХОД ИИ")
+        else:
+            self.turn_label.configure(text="ВАШ ХОД")
+
+        self.score_labels[0].configure(text=f"Вы   {self.scores[0]}", fg=self.ACCENT if self.turn == 0 else self.MUTED)
+        self.score_labels[1].configure(text=f"ИИ   {self.scores[1]}", fg=self.ACCENT if self.turn == 1 else self.MUTED)
         if not self.current_city:
-            self.city_hint.configure(text="Первый игрок может назвать любой город")
+            self.city_hint.configure(text="Первый ход — ваш, назовите любой город")
             tk.Label(self.city_line, text="Назовите первый город", bg=self.CARD,
                      fg="#a1aec0", font=("TkDefaultFont", 20, "bold")).pack()
-        else:
-            self.city_hint.configure(text="Следующий город должен начинаться с подсвеченной буквы")
-            # Locate the last actionable letter for the visual highlight.
-            letters = letters_in(self.current_city)
-            while len(letters) > 1 and letters[-1][1] in IGNORED_ENDINGS:
-                letters.pop()
-            active_index = letters[-1][0] if letters else -1
-            for index, char in enumerate(self.current_city):
-                tk.Label(self.city_line, text=char, bg=self.CARD,
-                         fg=self.ACCENT if index == active_index else self.INK,
-                         font=("TkDefaultFont", 25, "bold")).pack(side="left")
-        self.score_labels[0].configure(text=f"Игрок 1   {self.scores[0]}")
-        self.score_labels[1].configure(text=f"Игрок 2   {self.scores[1]}")
+            return
+
+        self.city_hint.configure(text="Следующий город начинается с подсвеченной буквы")
+        letters = letters_in(self.current_city)
+        while len(letters) > 1 and letters[-1][1] in IGNORED_ENDINGS:
+            letters.pop()
+        active_index = letters[-1][0] if letters else -1
+        for index, char in enumerate(self.current_city):
+            tk.Label(self.city_line, text=char, bg=self.CARD,
+                     fg=self.ACCENT if index == active_index else self.INK,
+                     font=("TkDefaultFont", 25, "bold")).pack(side="left")
+
+    def _available(self, letter: str) -> list[City]:
+        return available_cities(self.unique_cities, self.used_ids, letter)
 
     def submit(self) -> None:
-        if self.loading:
+        if self.loading or self.finished or self.ai_pending or self.turn != 0:
             return
         entered = self.entry.get().strip()
         if not entered:
             self._show_message("Введите название города.", self.RED)
             return
 
-        key = city_key(entered)
-        known_name = self.cities.get(key)
-        if known_name is None:
+        city = self.cities.get(city_key(entered))
+        if city is None:
             self._show_message("Такого названия нет в загруженном списке GeoNames.", self.RED)
             return
-        if key in self.used:
-            self._show_message("Этот город уже называли. Попробуйте другой.", self.RED)
+        if city.geoname_id in self.used_ids:
+            self._show_message("Этот город уже называли. Повторы и варианты названия запрещены.", self.RED)
             return
-        if self.current_city and first_letter(known_name) != last_letter(self.current_city):
+        if self.current_city and first_letter(city.name) != last_letter(self.current_city):
             required = last_letter(self.current_city).upper()
             self._show_message(f"Нужно назвать город на букву «{required}».", self.RED)
             return
 
-        self.used.add(key)
-        self.current_city = known_name
-        self.scores[self.turn] += 1
-        self.turn = 1 - self.turn
         self.entry.delete(0, "end")
+        self.hint_label.configure(text="")
+        self._play_city(city, player=0)
+
+    def _play_city(self, city: City, player: int) -> None:
+        self.used_ids.add(city.geoname_id)
+        self.current_city = city.name
+        self.scores[player] += 1
+        self.turn = 1 - player
         self._render_turn()
-        needed = last_letter(self.current_city).upper()
-        self._show_message(f"Отлично! Теперь город на «{needed}».", self.GREEN)
+
+        next_letter = last_letter(self.current_city)
+        if not self._available(next_letter):
+            winner = "Вы выиграли!" if player == 0 else "ИИ выиграл!"
+            loser = "ИИ" if player == 0 else "У вас"
+            self._finish(winner, f"{loser} больше не может назвать город на «{next_letter.upper()}».")
+            return
+
+        if self.turn == 1:
+            self.ai_pending = True
+            self._set_play_controls(False)
+            self._render_turn()
+            self._show_message("ИИ подбирает ответ…", self.MUTED)
+            self.ai_job = self.root.after(650, self._ai_turn)
+        else:
+            self._set_play_controls(True)
+            self.entry.focus_set()
+            self._show_message(f"Ваш ход: нужен город на «{next_letter.upper()}».", self.GREEN)
+
+    def _ai_turn(self) -> None:
+        self.ai_job = None
+        if self.finished:
+            return
+        required = last_letter(self.current_city)
+        city = choose_ai_city(
+            self.unique_cities, self.used_ids, required, self.difficulty.get()
+        )
+        self.ai_pending = False
+        if city is None:
+            self.turn = 0
+            self._finish("Вы выиграли!", "ИИ не нашёл подходящего города.")
+            return
+        self._play_city(city, player=1)
+
+    def show_hint(self) -> None:
+        if self.loading or self.finished or self.ai_pending or self.turn != 0:
+            return
+        required = last_letter(self.current_city) if self.current_city else ""
+        options = self._available(required)
+        if not options:
+            self.hint_label.configure(text="Подходящих городов больше нет.", fg=self.RED)
+            return
+        suggestion = random.choice(options)
+        self.hint_label.configure(text=f"Подсказка: {suggestion.name}", fg=self.ACCENT)
+
+    def _finish(self, title: str, detail: str) -> None:
+        self.finished = True
+        self.ai_pending = False
+        self.turn_label.configure(text="ИГРА ОКОНЧЕНА")
+        self._set_play_controls(False)
+        self._show_message(f"{title} {detail} Нажмите «Новая игра», чтобы сыграть ещё раз.", self.GREEN)
 
     def _show_message(self, text: str, color: str) -> None:
         self.message.configure(text=text, fg=color)
 
     def new_game(self) -> None:
-        self.used.clear()
+        if self.ai_job is not None:
+            try:
+                self.root.after_cancel(self.ai_job)
+            except tk.TclError:
+                pass
+            self.ai_job = None
+        self.used_ids.clear()
         self.current_city = ""
         self.turn = 0
         self.scores = [0, 0]
-        self._render_turn()
-        self._show_message("Новая игра началась. Игрок 1 называет любой город.", self.MUTED)
+        self.finished = False
+        self.ai_pending = False
         self.entry.delete(0, "end")
-        self.entry.focus_set()
+        self.hint_label.configure(text="", fg=self.ACCENT)
+        self._set_play_controls(not self.loading)
+        self._render_turn()
+        if not self.loading:
+            self._show_message("Новая игра началась. Ваш ход — назовите любой город.", self.MUTED)
+            self.entry.focus_set()
 
 
 def main() -> None:
